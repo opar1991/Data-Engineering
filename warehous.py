@@ -88,3 +88,5 @@ ORDER BY dim_branch.branch_name, dim_date.month_name
 total_revenue_by_branch = pd.read_sql(query, conn)
 print("\n===Total Revenue by Branch===")
 print(total_revenue_by_branch)
+
+

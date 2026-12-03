@@ -62,3 +62,5 @@ GROUP BY
 """
 
 result = pd.read_sql(query, conn)
+print("\n===Total Transaction Amount by Region and Branch===")
+print(result)
