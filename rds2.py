@@ -1,66 +1,179 @@
+
 import pandas as pd
 import rds
+import io
 
-connection = rds.get_connection()
-
+# 1. Extract
 file_path = r"C:\Users\user\Downloads\retail_sales_warehouse_(1).csv"
 
 print("Reading CSV file...")
+
 df = pd.read_csv(file_path)
+
 print("CSV file read successfully!")
-
-print("Preview of the DataFrame:")
 print(df.head(10))
-print("\n number of rows in the DataFrame:", len(df))
+print("Total rows:", len(df))
 
-#ensure numeric colums are of numeric type
-numeric_columns = ["quantity", "unit_price", "discount"]
+
+# 2. Transform
+
+# Convert numeric columns
+numeric_columns = ["order_id", "quantity", "unit_price", "discount"]
+
 for col in numeric_columns:
-    df[col] = pd.to_numeric(df[col], errors='coerce')
+    df[col] = pd.to_numeric(df[col], errors="coerce")
 
-#if discounmt is missing asume it is 0
-df['discount'] = df['discount'].fillna(0)
+# Missing discounts assumed to be zero
+df["discount"] = df["discount"].fillna(0)
 
-#convert order_date to datetime
-df['order_date'] = pd.to_datetime(df['order_date'], errors='coerce')
+# Convert order date
+df["order_date"] = pd.to_datetime(
+    df["order_date"], errors="coerce"
+)
 
-#create total_price column
-df['total_price'] = df['quantity'] * df['unit_price'] * (1 - df['discount'])
+# Clean text columns
+text_columns = [
+    "customer_id",
+    "customer_region",
+    "product_name",
+    "category",
+    "payment_method"
+]
 
-#clean text colums strip spaces and convert to lower case
-text_columns = ["customer_region", "product_name", "category", "payment_method"]
 for col in text_columns:
-    df[col] = df[col].str.strip().str.lower()
-df["customer_region"]=df["customer_region"].str.title()
-df["product_name"]=df["product_name"].str.title()
-df["category"]=df["category"].str.title()
-df["payment_method"]=df["payment_method"].str.title()
+    df[col] = df[col].astype("string").str.strip()
 
-#remove invalid rows
+# Standardise text casing
+for col in ["customer_region", "product_name",
+            "category", "payment_method"]:
+    df[col] = df[col].str.title()
 
+# Remove invalid records
 before_rows = len(df)
-df = df[df["quantity"] > 0]
-df = df[df["unit_price"] > 0]
-df = df[df["order_date"].notnull()]
-df=df[df["unit_price"].notnull()]
-after_rows = len(df)
 
-print(f"Removed {before_rows - after_rows} invalid rows. Remaining rows: {after_rows}")
+df = df.dropna(subset=[
+    "order_id",
+    "order_date",
+    "quantity",
+    "unit_price"
+])
 
-#remove rows with missing values in critical columns
-df = df.dropna(subset=["order_id", "order_date"])
+df = df[
+    (df["quantity"] > 0) &
+    (df["unit_price"] > 0) &
+    (df["discount"] >= 0) &
+    (df["discount"] <= 100)
+]
 
-#drop duplicates based on order_id
+# Remove duplicates
 df = df.drop_duplicates(subset=["order_id"])
 
-after_rows = len(df)
-print(f"After dropping duplicates and rows with missing critical values, remaining rows: {after_rows}")
+# Convert numeric columns to database-compatible types
+df["order_id"] = df["order_id"].astype("int64")
+df["quantity"] = df["quantity"].astype("int64")
 
-#save data as csv file
-output_file_path = r"C:\Users\user\Downloads\retail_sales_warehouse_cleaned1.csv"
+# Calculate total price (discount expressed as percentage)
+df["total_price"] = (
+    df["quantity"] *
+    df["unit_price"] *
+    (1 - df["discount"] / 100)
+).round(2)
+
+# Format date
+df["order_date"] = df["order_date"].dt.strftime("%Y-%m-%d")
+
+after_rows = len(df)
+
+print(f"Removed {before_rows - after_rows} invalid/duplicate rows.")
+print(f"Remaining rows: {after_rows}")
+
+
+# 3. Save cleaned CSV
+output_file_path = (
+    r"C:\Users\user\Downloads\retail_sales_warehouse_cleaned1.csv"
+)
+
 df.to_csv(output_file_path, index=False)
 
-print(f"Cleaned data saved to {output_file_path}")
+print("Cleaned CSV saved successfully!")
 
 
+# 4. Load into PostgreSQL
+print("Connecting to PostgreSQL...")
 
+connection = None
+cursor = None
+
+try:
+    connection = rds.get_connection()
+    cursor = connection.cursor()
+
+    print("Loading cleaned data...")
+
+    # Explicitly define column order
+    columns = [
+        "order_id",
+        "order_date",
+        "customer_id",
+        "customer_region",
+        "product_name",
+        "category",
+        "quantity",
+        "unit_price",
+        "discount",
+        "payment_method",
+        "total_price"
+    ]
+
+    # Prepare in-memory CSV buffer
+    buffer = io.StringIO()
+
+    df[columns].to_csv(
+        buffer,
+        index=False,
+        header=False,
+        na_rep="\\N"
+    )
+
+    buffer.seek(0)
+
+    # PostgreSQL COPY command
+    cursor.copy_expert("""
+        COPY retail_sales_warehouse_cleaned (
+            order_id,
+            order_date,
+            customer_id,
+            customer_region,
+            product_name,
+            category,
+            quantity,
+            unit_price,
+            discount,
+            payment_method,
+            total_price
+        )
+        FROM STDIN
+        WITH (FORMAT CSV, NULL '\\N')
+    """, buffer)
+
+    connection.commit()
+
+    print("Data loaded successfully!")
+    print(f"Total records loaded: {len(df)}")
+
+except Exception as e:
+
+    if connection:
+        connection.rollback()
+
+    print("ETL loading failed:", e)
+
+finally:
+
+    if cursor:
+        cursor.close()
+
+    if connection:
+        connection.close()
+
+    print("Database connection closed.")
